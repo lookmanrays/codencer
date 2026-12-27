@@ -48,8 +48,10 @@ OpenCode's unattended permission flag; explicit deny rules in the local OpenCode
 configuration remain enforced. A run counts as completed only when OpenCode
 reports a completed step with a terminal `stop` reason. Final text is optional.
 On macOS and Linux (including WSL), Codencer stops the CLI and its tracked child
-processes before it reports completion, cancellation, or timeout. This includes
-shell tools that inherit the execution environment but start a separate session.
+processes before it reports completion, cancellation, or timeout. Linux uses
+a per-attempt supervisor that adopts and reaps orphaned children, including
+shell tools that start a separate session. On macOS, tracking follows process
+groups, ancestry, and the inherited execution environment.
 If Codencer cannot confirm cleanup, the run requires manual attention and Codencer
 preserves the worktree for inspection. Process tracking is not a sandbox or a
 guarantee for independently launched services. Native Windows execution is

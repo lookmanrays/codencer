@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -48,6 +49,11 @@ func TestOpenCodeProcessFixture(t *testing.T) {
 	child := exec.Command(os.Args[0], "-test.run=^TestOpenCodeProcessFixture$")
 	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	child.Env = append(os.Environ(), "CODENCER_TEST_PROCESS_CHILD=1")
+	if runtime.GOOS == "linux" {
+		// The Linux supervisor must still adopt a detached child that did not
+		// retain its original environment.
+		child.Env = []string{"CODENCER_TEST_PROCESS_FIXTURE=" + dir, "CODENCER_TEST_PROCESS_CHILD=1"}
+	}
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
