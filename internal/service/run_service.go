@@ -344,9 +344,11 @@ func (s *RunService) dispatchStepAsync(ctx context.Context, runID string, step *
 	done := make(chan struct{})
 	s.registerExecution(runID, step.ID, cancel, done)
 
+	// The caller can encode the accepted step while the worker changes its state.
+	workerStep := *step
 	go func() {
-		if err := s.dispatchPreparedStep(context.Background(), dispatchCtx, runID, step, done); err != nil {
-			slog.Error("Failed to dispatch step asynchronously", "runID", runID, "stepID", step.ID, "error", err)
+		if err := s.dispatchPreparedStep(context.Background(), dispatchCtx, runID, &workerStep, done); err != nil {
+			slog.Error("Failed to dispatch step asynchronously", "runID", runID, "stepID", workerStep.ID, "error", err)
 		}
 	}()
 
