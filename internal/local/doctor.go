@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"agent-bridge/internal/profile"
 	"agent-bridge/internal/project"
 )
 
@@ -96,6 +97,13 @@ func BuildDoctorReport(opts DoctorOptions) DoctorReport {
 		lowLevelBinaryCheck("codencer-connectord", "cmd/codencer-connectord", "bin/codencer-connectord", opts.RepoRoot),
 		agentBinaryCheck(probe, "codex_cli", "CODEX_BINARY", "codex"),
 		agentBinaryCheck(probe, "claude_cli", "CLAUDE_BINARY", "claude"),
+	)
+	if projectUsesAdapter(opts, "opencode") {
+		checks = append(checks, agentBinaryCheck(probe, "opencode_cli", "OPENCODE_BINARY", "opencode"))
+	} else {
+		checks = append(checks, Check{Name: "opencode_cli", Status: CheckSkipped, Detail: "not used by the selected project"})
+	}
+	checks = append(checks,
 		relayConnectorPresenceCheck(opts.RepoRoot, opts.Config),
 		daemonHealthCheck(opts.Config.DefaultDaemonURL, opts.HTTPClient),
 	)
@@ -347,4 +355,47 @@ func firstLine(output, fallback string) string {
 		line = line[:200]
 	}
 	return line
+}
+
+func projectUsesAdapter(opts DoctorOptions, name string) bool {
+	registry, err := project.LoadRegistry(opts.Paths.ProjectsFile)
+	if err != nil {
+		return false
+	}
+	var selected *project.Project
+	if resolved, err := project.ResolveProject(registry, project.ResolveOptions{ExplicitID: opts.ProjectID}); err == nil {
+		selected = &resolved.Project
+	} else if strings.TrimSpace(opts.ProjectID) != "" {
+		return false
+	}
+	return AdapterInUse(registry, selected, name)
+}
+
+// AdapterInUse reports whether the selected project runs on adapter. Without a
+// selected project it considers every registered one.
+func AdapterInUse(registry *project.Registry, selected *project.Project, adapter string) bool {
+	if selected != nil {
+		return projectAdapter(*selected) == adapter
+	}
+	if registry == nil {
+		return false
+	}
+	for _, p := range registry.Projects {
+		if projectAdapter(p) == adapter {
+			return true
+		}
+	}
+	return false
+}
+
+func projectAdapter(p project.Project) string {
+	resolved, err := profile.Resolve(profile.ResolveOptions{
+		ProjectDefaultAdapter: p.DefaultAdapter,
+		ProjectProfile:        p.AdapterProfile,
+		AllowDangerousBypass:  true,
+	})
+	if err != nil {
+		return strings.TrimSpace(p.DefaultAdapter)
+	}
+	return resolved.Adapter
 }

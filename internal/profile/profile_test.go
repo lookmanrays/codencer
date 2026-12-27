@@ -12,6 +12,26 @@ func TestResolveDefaultsCodexToWorkspaceProfile(t *testing.T) {
 	}
 }
 
+func TestResolveDefaultsOpenCodeToProfile(t *testing.T) {
+	resolved, err := Resolve(ResolveOptions{Adapter: "opencode"})
+	if err != nil {
+		t.Fatalf("resolve opencode: %v", err)
+	}
+	if resolved.ProfileID != "opencode-default" || resolved.Adapter != "opencode" || resolved.DaemonAdapter != "opencode" {
+		t.Fatalf("unexpected resolution: %+v", resolved)
+	}
+}
+
+func TestResolveLegacyOpenCodeProjectProfile(t *testing.T) {
+	resolved, err := Resolve(ResolveOptions{ProjectDefaultAdapter: "opencode", ProjectProfile: "opencode"})
+	if err != nil {
+		t.Fatalf("resolve legacy opencode profile: %v", err)
+	}
+	if resolved.ProfileID != "opencode-default" || resolved.Source != "legacy_adapter_profile" {
+		t.Fatalf("unexpected legacy resolution: %+v", resolved)
+	}
+}
+
 func TestResolveLegacyProjectProfile(t *testing.T) {
 	resolved, err := Resolve(ResolveOptions{ProjectDefaultAdapter: "codex", ProjectProfile: "codex"})
 	if err != nil {
@@ -64,5 +84,19 @@ func TestDangerousBypassRequiresExplicitAllow(t *testing.T) {
 func TestResolveRejectsAdapterMismatch(t *testing.T) {
 	if _, err := Resolve(ResolveOptions{Adapter: "claude", ProfileID: "codex-workspace"}); err == nil {
 		t.Fatal("expected adapter/profile mismatch to fail")
+	}
+}
+
+func TestForAdapterReplacesOnlyIncompatibleProfiles(t *testing.T) {
+	for _, tc := range []struct{ adapter, current, want string }{
+		{"opencode", "codex-workspace", "opencode-default"},
+		{"opencode", "", "opencode-default"},
+		{"codex", "codex-full", "codex-full"},
+		{"codex", "codex-danger-bypass", "codex-danger-bypass"},
+		{"unmapped", "codex-workspace", "codex-workspace"},
+	} {
+		if got := ForAdapter(tc.adapter, tc.current); got != tc.want {
+			t.Errorf("ForAdapter(%q, %q) = %q, want %q", tc.adapter, tc.current, got, tc.want)
+		}
 	}
 }

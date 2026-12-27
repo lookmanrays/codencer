@@ -1545,6 +1545,7 @@ func applyProjectConfigOverrides(cfg projectconfig.Config, opts projectInitOptio
 	}
 	if strings.TrimSpace(opts.Adapter) != "" {
 		cfg.Execution.DefaultAdapter = strings.TrimSpace(opts.Adapter)
+		cfg.Execution.DefaultProfile = profilepkg.ForAdapter(opts.Adapter, cfg.Execution.DefaultProfile)
 	}
 	if profile, err := adapterProfileAlias(opts.AdapterProfile, opts.Profile); err == nil && strings.TrimSpace(profile) != "" {
 		cfg.Execution.DefaultProfile = profile
@@ -1567,7 +1568,9 @@ func projectFromConfig(repoRoot, configPath string, cfg projectconfig.Config, op
 	if err != nil {
 		return projectpkg.Project{}, nil, err
 	}
-	profile = firstNonEmpty(profile, cfg.Execution.DefaultProfile)
+	if profile == "" {
+		profile = profilepkg.ForAdapter(adapter, cfg.Execution.DefaultProfile)
+	}
 	daemonURL := firstNonEmpty(opts.DaemonURL, localCfg.DefaultDaemonURL)
 	name := firstNonEmpty(opts.Name, cfg.Project.Name)
 	return projectpkg.NewProject(projectpkg.ProjectOptions{
@@ -2651,7 +2654,7 @@ func executorTest(id string) (executorTestResult, error) {
 	}
 	path, err := exec.LookPath(command)
 	if err != nil {
-		result.Message = "executor command " + command + " was not found on PATH; install/authenticate it before selecting this executor for live runs"
+		result.Message = "executor command " + command + " was not found or is not executable; install/authenticate it before selecting this executor for live runs"
 		return result, err
 	}
 	result.OK = true
@@ -2731,6 +2734,9 @@ func executorCommand(profile profilepkg.Profile) string {
 	case "fake":
 		return "codencer"
 	default:
+		if command, ok := profilepkg.ExecutorBinary(profile.Adapter); ok {
+			return command
+		}
 		return profile.DaemonAdapter
 	}
 }
