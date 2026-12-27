@@ -46,8 +46,14 @@ when it is not on `PATH`, or set `OPENCODE_SIMULATION_MODE=1` for deterministic
 adapter testing. Codencer invokes `opencode run` with structured JSON events and
 OpenCode's unattended permission flag; explicit deny rules in the local OpenCode
 configuration remain enforced. A run counts as completed only when OpenCode
-reports a finished step; exit status 0 alone is not enough. Cancelling a run, or
-reaching its timeout, stops OpenCode and the processes it started.
+reports a completed step with a terminal `stop` reason. Final text is optional.
+On macOS and Linux (including WSL), Codencer stops the CLI and its tracked child
+processes before it reports completion, cancellation, or timeout. This includes
+shell tools that inherit the execution environment but start a separate session.
+If Codencer cannot confirm cleanup, the run requires manual attention and Codencer
+preserves the worktree for inspection. Process tracking is not a sandbox or a
+guarantee for independently launched services. Native Windows execution is
+outside the supported daemon platforms.
 
 Gateway MCP tools accept the same override:
 

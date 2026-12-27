@@ -1,52 +1,61 @@
+//go:build darwin || linux
+
 package common
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"time"
+
+	"agent-bridge/internal/domain"
 )
 
-const (
-	// processTreeGrace is how long a cancelled tree may shut down before it is killed.
-	processTreeGrace = 2 * time.Second
-	// processTreeKillWait bounds the wait for killed processes to disappear.
-	processTreeKillWait = 2 * time.Second
-	processTreePoll     = 50 * time.Millisecond
-)
+const processTreeKillWait = 2 * time.Second
 
-// ErrProcessTreeAlive reports that descendants survived a forced stop.
-var ErrProcessTreeAlive = errors.New("process tree still running after forced stop")
-
-// RunProcessTree runs cmd to completion. When ctx ends first, it stops cmd and
-// every descendant, including children that moved to their own session or
-// process group, and returns only once they are gone or the kill wait elapses.
-//
-// cmd must be created with exec.Command, not exec.CommandContext. Its standard
-// streams should be files, so that waiting cannot block on inherited pipes.
+// RunProcessTree waits for the command and its workspace writers on both exit
+// and cancellation. Its standard streams must be files so waiting for the
+// command does not also wait for inherited pipes.
 func RunProcessTree(ctx context.Context, cmd *exec.Cmd) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	prepareProcessTree(cmd)
+	tree, err := prepareProcessTree(cmd)
+	if err != nil {
+		return err
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	// Read the root before Wait can reap it, even if the command exited immediately.
+	rootErr := tree.identifyRoot(cmd.Process.Pid)
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
-
-	select {
-	case err := <-exited:
-		cleanupProcessGroup(cmd.Process.Pid)
-		return err
-	case <-ctx.Done():
+	if rootErr != nil {
+		_ = cmd.Process.Kill()
+		return errors.Join(fmt.Errorf("%w: identify command: %v", domain.ErrAdapterStopUnconfirmed, rootErr), waitForProcess(exited))
 	}
 
-	stopErr := stopProcessTree(cmd.Process.Pid)
 	select {
 	case err := <-exited:
-		return errors.Join(err, stopErr)
-	case <-time.After(processTreeKillWait):
-		return errors.Join(ctx.Err(), ErrProcessTreeAlive)
+		return errors.Join(err, tree.stop())
+	case <-ctx.Done():
+		stopErr := tree.stop()
+		if stopErr != nil {
+			_ = cmd.Process.Kill()
+		}
+		return errors.Join(ctx.Err(), stopErr, waitForProcess(exited))
+	}
+}
+
+func waitForProcess(exited <-chan error) error {
+	timer := time.NewTimer(processTreeKillWait)
+	defer timer.Stop()
+	select {
+	case err := <-exited:
+		return err
+	case <-timer.C:
+		return domain.ErrAdapterStopUnconfirmed
 	}
 }

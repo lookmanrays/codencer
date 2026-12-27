@@ -31,6 +31,7 @@ type textPart struct {
 const maxEventBytes = 16 * 1024 * 1024
 
 type finishPart struct {
+	Type   string `json:"type"`
 	Reason string `json:"reason"`
 }
 
@@ -56,10 +57,11 @@ func (s eventSummary) incompleteReason() string {
 	switch s.finishReason {
 	case "tool-calls":
 		return "OpenCode exited after a tool call without finishing the task."
-	case "length", "content-filter", "error":
+	case "stop":
+		return ""
+	default:
 		return fmt.Sprintf("OpenCode stopped before finishing the task (reason: %s).", s.finishReason)
 	}
-	return ""
 }
 
 func parseEvents(stdoutPath string) eventSummary {
@@ -88,7 +90,7 @@ func parseEvents(stdoutPath string) eventSummary {
 			summary.finished = false
 		case "step_finish":
 			var part finishPart
-			if len(event.Part) == 0 || json.Unmarshal(event.Part, &part) != nil {
+			if json.Unmarshal(event.Part, &part) != nil || part.Type != "step-finish" || strings.TrimSpace(part.Reason) == "" {
 				summary.streamError = "malformed step_finish event"
 				continue
 			}

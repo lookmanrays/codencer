@@ -28,8 +28,10 @@ const (
 )
 
 type processState struct {
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel         context.CancelFunc
+	done           chan struct{}
+	cancelObserved bool
+	stopErr        error
 }
 
 // Adapter implements domain.Adapter for the OpenCode non-interactive CLI.
@@ -71,33 +73,40 @@ func (a *Adapter) Start(ctx context.Context, step *domain.Step, attempt *domain.
 	a.mu.Unlock()
 
 	go func() {
-		defer close(state.done)
 		defer cancel()
-		defer func() {
-			a.mu.Lock()
-			delete(a.processes, attempt.ID)
-			a.mu.Unlock()
-		}()
-
+		var runErr error
 		if common.IsSimulationEnabled(a.Name()) {
 			_ = common.RunSimulation(execCtx, step, attempt, attemptArtifactRoot, workspaceRoot)
-			return
+		} else {
+			runErr = runAttempt(execCtx, step, attempt, workspaceRoot, attemptArtifactRoot)
 		}
-		_ = runAttempt(execCtx, step, attempt, workspaceRoot, attemptArtifactRoot)
+
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if errors.Is(runErr, domain.ErrAdapterStopUnconfirmed) {
+			state.stopErr = runErr
+		}
+		// If cleanup was uncertain, keep the outcome until the service sees it
+		// through Poll or Cancel, whichever it calls first.
+		if state.stopErr == nil || state.cancelObserved {
+			delete(a.processes, attempt.ID)
+		}
+		close(state.done)
 	}()
 	return nil
 }
 
 func (a *Adapter) Poll(ctx context.Context, attemptID string) (bool, error) {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	state, exists := a.processes[attemptID]
-	a.mu.Unlock()
 	if !exists {
 		return false, nil
 	}
 	select {
 	case <-state.done:
-		return false, nil
+		delete(a.processes, attemptID)
+		return false, state.stopErr
 	default:
 		return true, nil
 	}
@@ -106,20 +115,29 @@ func (a *Adapter) Poll(ctx context.Context, attemptID string) (bool, error) {
 func (a *Adapter) Cancel(ctx context.Context, attemptID string) error {
 	a.mu.Lock()
 	state, exists := a.processes[attemptID]
-	a.mu.Unlock()
 	if !exists {
+		a.mu.Unlock()
 		return nil
 	}
+	state.cancelObserved = true
+	select {
+	case <-state.done:
+		delete(a.processes, attemptID)
+		a.mu.Unlock()
+		return state.stopErr
+	default:
+	}
+	a.mu.Unlock()
 	state.cancel()
 	// Callers may record a terminal state as soon as Cancel returns, so wait
 	// until the process tree can no longer touch the workspace.
 	select {
 	case <-state.done:
-		return nil
+		return state.stopErr
 	case <-ctx.Done():
-		return ctx.Err()
+		return errors.Join(ctx.Err(), domain.ErrAdapterStopUnconfirmed)
 	case <-time.After(cancelWait):
-		return fmt.Errorf("opencode attempt %s did not stop within %s", attemptID, cancelWait)
+		return fmt.Errorf("%w: OpenCode attempt %s did not stop within %s", domain.ErrAdapterStopUnconfirmed, attemptID, cancelWait)
 	}
 }
 
@@ -190,7 +208,7 @@ func runAttempt(ctx context.Context, step *domain.Step, attempt *domain.Attempt,
 
 	result := resultFromOutput(attempt, filepath.Join(artifactRoot, stdoutLogFile), filepath.Join(artifactRoot, stderrLogFile), runErr, ctx.Err())
 	if err := writeResult(filepath.Join(artifactRoot, resultFile), result); err != nil {
-		return fmt.Errorf("write normalized result: %w", err)
+		return errors.Join(runErr, fmt.Errorf("write normalized result: %w", err))
 	}
 	return runErr
 }
@@ -219,13 +237,9 @@ func resultFromOutput(attempt *domain.Attempt, stdoutPath, stderrPath string, ru
 		result.RequestedAdapter = attempt.Adapter
 	}
 
-	events := parseEvents(stdoutPath)
-	if events.lastText != "" {
-		result.Summary = events.lastText
-	}
-	if errors.Is(runErr, common.ErrProcessTreeAlive) {
+	if errors.Is(runErr, domain.ErrAdapterStopUnconfirmed) {
 		result.State = domain.StepStateNeedsManualAttention
-		result.Summary = "OpenCode was told to stop, but some of its processes are still running."
+		result.Summary = "Could not confirm that OpenCode and its child processes stopped."
 		return result
 	}
 	if ctxErr == context.Canceled {
@@ -237,6 +251,10 @@ func resultFromOutput(attempt *domain.Attempt, stdoutPath, stderrPath string, ru
 		result.State = domain.StepStateTimeout
 		result.Summary = "OpenCode execution timed out."
 		return result
+	}
+	events := parseEvents(stdoutPath)
+	if events.lastText != "" {
+		result.Summary = events.lastText
 	}
 	if events.eventError != "" || runErr != nil {
 		result.State = domain.StepStateFailedAdapter

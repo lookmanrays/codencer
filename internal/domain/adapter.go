@@ -2,7 +2,12 @@ package domain
 
 import (
 	"context"
+	"errors"
 )
+
+// ErrAdapterStopUnconfirmed means the adapter cannot confirm that its execution
+// has stopped using the workspace. Poll or Cancel can report this outcome.
+var ErrAdapterStopUnconfirmed = errors.New("adapter stop could not be confirmed")
 
 // Adapter interface specifies the provider-neutral execution contract.
 type Adapter interface {

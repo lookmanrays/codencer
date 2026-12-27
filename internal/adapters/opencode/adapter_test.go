@@ -43,7 +43,7 @@ func TestResultFromOutputCompletesWithoutText(t *testing.T) {
 	dir := t.TempDir()
 	stdout := filepath.Join(dir, stdoutLogFile)
 	stderr := filepath.Join(dir, stderrLogFile)
-	writeTestFile(t, stdout, "{\"type\":\"step_finish\",\"part\":{}}\n")
+	writeTestFile(t, stdout, `{"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}`+"\n")
 	writeTestFile(t, stderr, "")
 
 	result := resultFromOutput(&domain.Attempt{ID: "attempt-2", Adapter: AdapterID}, stdout, stderr, nil, nil)
@@ -223,14 +223,17 @@ printf '%s\n' '{"type":"step_finish","part":{"type":"step-finish","reason":"stop
 }
 
 func TestResultFromOutputRequiresCompletionSignal(t *testing.T) {
-	const finish = `{"type":"step_finish","part":{"reason":"stop"}}`
+	const finish = `{"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}`
 	cases := map[string]struct{ stdout, want string }{
 		"silent":         {"", "without reporting"},
 		"not json":       {"all good\n", "without reporting"},
 		"text only":      {`{"type":"text","part":{"type":"text","text":"partial","time":{"end":1}}}` + "\n", "without reporting"},
-		"after tool":     {`{"type":"step_finish","part":{"reason":"tool-calls"}}` + "\n", "after a tool call"},
+		"after tool":     {`{"type":"step_finish","part":{"type":"step-finish","reason":"tool-calls"}}` + "\n", "after a tool call"},
 		"next step open": {finish + "\n" + `{"type":"step_start","part":{}}` + "\n", "without reporting"},
-		"length limit":   {`{"type":"step_finish","part":{"reason":"length"}}` + "\n", "reason: length"},
+		"missing reason": {`{"type":"step_finish","part":{"type":"step-finish"}}` + "\n", "malformed step_finish"},
+		"empty part":     {`{"type":"step_finish","part":{}}` + "\n", "malformed step_finish"},
+		"unknown reason": {`{"type":"step_finish","part":{"type":"step-finish","reason":"unknown"}}` + "\n", "reason: unknown"},
+		"length limit":   {`{"type":"step_finish","part":{"type":"step-finish","reason":"length"}}` + "\n", "reason: length"},
 		"truncated":      {finish + "\n" + `{"type":"text","part":{"ty`, "malformed or truncated"},
 		"oversized":      {finish + "\n" + `{"type":"text","pad":"` + strings.Repeat("x", maxEventBytes) + `"}` + "\n", "token too long"},
 	}

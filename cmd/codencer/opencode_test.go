@@ -108,9 +108,17 @@ func TestDoctorChecksOpenCodeOnlyForItsProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	missing := filepath.Join(t.TempDir(), "missing-opencode")
+	t.Setenv("OPENCODE_BINARY", missing)
 	for id, want := range map[string]string{"fixture": local.CheckWarning, "other": local.CheckSkipped} {
-		report := local.BuildDoctorReport(local.DoctorOptions{Paths: paths, ProjectID: id, Probe: func(string, ...string) local.ProbeResult {
-			return local.ProbeResult{Err: os.ErrNotExist}
+		report := local.BuildDoctorReport(local.DoctorOptions{Paths: paths, ProjectID: id, Probe: func(command string, _ ...string) local.ProbeResult {
+			if command == missing {
+				if id == "other" {
+					t.Error("doctor should not probe an unused OpenCode override")
+				}
+				return local.ProbeResult{Err: os.ErrNotExist}
+			}
+			return local.ProbeResult{Path: command, Output: "ok"}
 		}})
 		found := false
 		for _, check := range report.Checks {
@@ -125,4 +133,26 @@ func TestDoctorChecksOpenCodeOnlyForItsProject(t *testing.T) {
 			t.Errorf("project %s: opencode_cli check missing", id)
 		}
 	}
+
+	binary := filepath.Join(t.TempDir(), "local-opencode")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\necho 1.19.6\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENCODE_BINARY", binary)
+	report := local.BuildDoctorReport(local.DoctorOptions{
+		Paths: paths, ProjectID: "fixture",
+		Probe: func(command string, args ...string) local.ProbeResult {
+			if command == binary {
+				return local.DefaultProbe(command, args...)
+			}
+			return local.ProbeResult{Path: command, Output: "ok"}
+		},
+	})
+	for _, check := range report.Checks {
+		if check.Name == "opencode_cli" && check.Status == local.CheckOK && check.Detail == "1.19.6" {
+			return
+		}
+	}
+	t.Fatal("doctor did not use the executable outside PATH for the OpenCode project")
+
 }

@@ -710,9 +710,11 @@ func (s *RunService) executeAttempt(
 		s.updateAttemptResult(ctx, attempt)
 		return attempt.Result, PolicyEvaluation{}, nil
 	}
+	var workspaceMayStillBeInUse bool
 	defer func() {
-		// Ensure cleanup happens even if subsequent steps fail
-		_ = workspace.RemoveWorktree(context.Background(), baseRepo, workspaceRoot)
+		if !workspaceMayStillBeInUse {
+			_ = workspace.RemoveWorktree(context.Background(), baseRepo, workspaceRoot)
+		}
 	}()
 
 	// 2. Provision Workspace
@@ -754,6 +756,7 @@ func (s *RunService) executeAttempt(
 
 	// 3. Poll
 	if !s.pollAdapter(ctx, runID, adapter, attempt, s.attemptsRepo, step, provRes) {
+		workspaceMayStillBeInUse = attempt.Result.State == domain.StepStateNeedsManualAttention
 		persistCtx := ctx
 		if ctx.Err() != nil {
 			persistCtx = context.Background()
@@ -1096,25 +1099,31 @@ func (s *RunService) pollAdapter(ctx context.Context, runID string, adapter doma
 	for {
 		select {
 		case <-ctx.Done():
-			_ = adapter.Cancel(context.Background(), attempt.ID)
-			if s.waitForAdapterStop(adapter, attempt.ID, abortGracePeriod) {
-				attempt.Result = s.newResultSpec(runID, step, attempt, domain.StepStateCancelled, "Execution cancelled by operator request.")
+			if err := stopAdapter(adapter, attempt.ID); err != nil {
+				attempt.Result = s.newResultSpec(runID, step, attempt, domain.StepStateNeedsManualAttention, "Abort requested, but the adapter stop could not be confirmed: "+err.Error())
 			} else {
-				attempt.Result = s.newResultSpec(runID, step, attempt, domain.StepStateNeedsManualAttention, "Abort requested, but the adapter did not confirm cancellation before the grace period elapsed.")
+				attempt.Result = s.newResultSpec(runID, step, attempt, domain.StepStateCancelled, "Execution cancelled by operator request.")
 			}
 			attempt.Result.Provisioning = prov
 			return false
 		case <-timeoutChan:
 			slog.Warn("Attempt timed out", "attemptID", attempt.ID, "timeoutSeconds", step.TimeoutSeconds)
-			_ = adapter.Cancel(context.Background(), attempt.ID)
-			attempt.Result = s.newResultSpec(runID, step, attempt, domain.StepStateTimeout, fmt.Sprintf("Execution timed out after %d seconds", step.TimeoutSeconds))
+			if err := stopAdapter(adapter, attempt.ID); err != nil {
+				attempt.Result = s.newResultSpec(runID, step, attempt, domain.StepStateNeedsManualAttention, fmt.Sprintf("Execution exceeded %d seconds and the adapter stop could not be confirmed: %v", step.TimeoutSeconds, err))
+			} else {
+				attempt.Result = s.newResultSpec(runID, step, attempt, domain.StepStateTimeout, fmt.Sprintf("Execution timed out after %d seconds", step.TimeoutSeconds))
+			}
 			attempt.Result.Provisioning = prov
 			_ = repo.UpdateResult(context.Background(), attempt)
 			return false
 		case <-pollTicker.C:
 			running, err := adapter.Poll(ctx, attempt.ID)
 			if err != nil {
-				attempt.Result = s.newResultSpec(runID, step, attempt, domain.StepStateFailedAdapter, fmt.Sprintf("Poll error: %v", err))
+				if errors.Is(err, domain.ErrAdapterStopUnconfirmed) {
+					attempt.Result = s.newResultSpec(runID, step, attempt, domain.StepStateNeedsManualAttention, "The adapter did not confirm that its execution stopped: "+err.Error())
+				} else {
+					attempt.Result = s.newResultSpec(runID, step, attempt, domain.StepStateFailedAdapter, fmt.Sprintf("Poll error: %v", err))
+				}
 				attempt.Result.Provisioning = prov
 				_ = repo.UpdateResult(context.Background(), attempt)
 				return false
@@ -1178,17 +1187,26 @@ func (s *RunService) isAbortRequested(runID string) bool {
 	return false
 }
 
-func (s *RunService) waitForAdapterStop(adapter domain.Adapter, attemptID string, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
+// stopAdapter shares one deadline between the stop request and confirmation.
+// Adapters may acknowledge a cancellation before their execution has ended.
+func stopAdapter(adapter domain.Adapter, attemptID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), abortGracePeriod)
+	defer cancel()
+	if err := adapter.Cancel(ctx, attemptID); err != nil {
+		return err
+	}
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
 	for {
-		running, err := adapter.Poll(context.Background(), attemptID)
-		if err == nil && !running {
-			return true
+		running, err := adapter.Poll(ctx, attemptID)
+		if err != nil || !running {
+			return err
 		}
-		if time.Now().After(deadline) {
-			return false
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
 		}
-		time.Sleep(200 * time.Millisecond)
 	}
 }
 

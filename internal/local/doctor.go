@@ -98,7 +98,7 @@ func BuildDoctorReport(opts DoctorOptions) DoctorReport {
 		agentBinaryCheck(probe, "codex_cli", "CODEX_BINARY", "codex"),
 		agentBinaryCheck(probe, "claude_cli", "CLAUDE_BINARY", "claude"),
 	)
-	if projectUsesAdapter(opts, "opencode") || os.Getenv("OPENCODE_BINARY") != "" {
+	if projectUsesAdapter(opts, "opencode") {
 		checks = append(checks, agentBinaryCheck(probe, "opencode_cli", "OPENCODE_BINARY", "opencode"))
 	} else {
 		checks = append(checks, Check{Name: "opencode_cli", Status: CheckSkipped, Detail: "not used by the selected project"})
@@ -365,6 +365,8 @@ func projectUsesAdapter(opts DoctorOptions, name string) bool {
 	var selected *project.Project
 	if resolved, err := project.ResolveProject(registry, project.ResolveOptions{ExplicitID: opts.ProjectID}); err == nil {
 		selected = &resolved.Project
+	} else if strings.TrimSpace(opts.ProjectID) != "" {
+		return false
 	}
 	return AdapterInUse(registry, selected, name)
 }
