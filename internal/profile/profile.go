@@ -2,6 +2,7 @@ package profile
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 )
@@ -176,6 +177,45 @@ func Resolve(opts ResolveOptions) (Resolution, error) {
 		DaemonAdapter: p.DaemonAdapter,
 		Source:        source,
 	}, nil
+}
+
+// DefaultForAdapter returns the built-in default profile ID for adapter, or ""
+// when the adapter has none.
+func DefaultForAdapter(adapter string) string {
+	return defaultProfileForAdapter(adapter)
+}
+
+// ForAdapter keeps current when it is usable with adapter. Otherwise it returns
+// the adapter's default profile, or current when the adapter has no default.
+func ForAdapter(adapter, current string) string {
+	if strings.TrimSpace(current) != "" {
+		if _, err := Resolve(ResolveOptions{Adapter: adapter, ProfileID: current, AllowDangerousBypass: true}); err == nil {
+			return current
+		}
+	}
+	if id := defaultProfileForAdapter(adapter); id != "" {
+		return id
+	}
+	return current
+}
+
+var executorBinaries = map[string]struct{ env, name string }{
+	"codex":    {"CODEX_BINARY", "codex"},
+	"claude":   {"CLAUDE_BINARY", "claude"},
+	"opencode": {"OPENCODE_BINARY", "opencode"},
+}
+
+// ExecutorBinary returns the command the adapter launches, honoring its
+// *_BINARY override. ok is false when the adapter has no local CLI mapping.
+func ExecutorBinary(adapter string) (command string, ok bool) {
+	binary, ok := executorBinaries[strings.TrimSpace(adapter)]
+	if !ok {
+		return "", false
+	}
+	if override := strings.TrimSpace(os.Getenv(binary.env)); override != "" {
+		return override, true
+	}
+	return binary.name, true
 }
 
 func defaultProfileForAdapter(adapter string) string {

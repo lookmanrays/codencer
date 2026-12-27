@@ -3,7 +3,9 @@ package opencode
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +30,7 @@ func TestResultFromOutputUsesLastCompletedTextEvent(t *testing.T) {
 	dir := t.TempDir()
 	stdout := filepath.Join(dir, stdoutLogFile)
 	stderr := filepath.Join(dir, stderrLogFile)
-	writeTestFile(t, stdout, "not json\n{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"first\",\"time\":{\"end\":1}}}\n{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"final outcome\",\"time\":{\"end\":2}}}\n")
+	writeTestFile(t, stdout, "not json\n{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"first\",\"time\":{\"end\":1}}}\n{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"final outcome\",\"time\":{\"end\":2}}}\n{\"type\":\"step_finish\",\"part\":{\"type\":\"step-finish\",\"reason\":\"stop\"}}\n")
 	writeTestFile(t, stderr, "")
 
 	result := resultFromOutput(&domain.Attempt{ID: "attempt-1", Adapter: AdapterID}, stdout, stderr, nil, nil)
@@ -99,7 +101,7 @@ func TestAdapterSimulationLifecycle(t *testing.T) {
 func TestAdapterRealLifecycleWritesNormalizedArtifacts(t *testing.T) {
 	t.Setenv("OPENCODE_SIMULATION_MODE", "0")
 	t.Setenv("ALL_ADAPTERS_SIMULATION_MODE", "0")
-	binary := writeExecutable(t, "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"workspace updated\",\"time\":{\"end\":1}}}'\n")
+	binary := writeExecutable(t, "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"workspace updated\",\"time\":{\"end\":1}}}' '{\"type\":\"step_finish\",\"part\":{\"type\":\"step-finish\",\"reason\":\"stop\"}}'\n")
 	t.Setenv(binaryEnvVar, binary)
 	adapter := NewAdapter()
 	workspace := filepath.Join(t.TempDir(), "workspace")
@@ -184,6 +186,7 @@ if [ -n "$stdin" ]; then
 else
   printf '%s\n' "{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"no stdin\",\"time\":{\"end\":1}}}"
 fi
+printf '%s\n' '{"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}'
 `
 	binary := writeExecutable(t, script)
 	t.Setenv(binaryEnvVar, binary)
@@ -216,6 +219,82 @@ fi
 	}
 	if len(promptData) == 0 {
 		t.Fatal("prompt.txt should not be empty")
+	}
+}
+
+func TestResultFromOutputRequiresCompletionSignal(t *testing.T) {
+	const finish = `{"type":"step_finish","part":{"reason":"stop"}}`
+	cases := map[string]struct{ stdout, want string }{
+		"silent":         {"", "without reporting"},
+		"not json":       {"all good\n", "without reporting"},
+		"text only":      {`{"type":"text","part":{"type":"text","text":"partial","time":{"end":1}}}` + "\n", "without reporting"},
+		"after tool":     {`{"type":"step_finish","part":{"reason":"tool-calls"}}` + "\n", "after a tool call"},
+		"next step open": {finish + "\n" + `{"type":"step_start","part":{}}` + "\n", "without reporting"},
+		"length limit":   {`{"type":"step_finish","part":{"reason":"length"}}` + "\n", "reason: length"},
+		"truncated":      {finish + "\n" + `{"type":"text","part":{"ty`, "malformed or truncated"},
+		"oversized":      {finish + "\n" + `{"type":"text","pad":"` + strings.Repeat("x", maxEventBytes) + `"}` + "\n", "token too long"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			stdout := filepath.Join(dir, stdoutLogFile)
+			writeTestFile(t, stdout, tc.stdout)
+			result := resultFromOutput(&domain.Attempt{ID: "a"}, stdout, filepath.Join(dir, stderrLogFile), nil, nil)
+			if result.State != domain.StepStateFailedAdapter || !strings.Contains(result.Summary, tc.want) {
+				t.Fatalf("state=%s summary=%q, want failed_adapter containing %q", result.State, result.Summary, tc.want)
+			}
+		})
+	}
+}
+
+// Cancel must not return while any descendant can still write to the workspace.
+// The service uses the same call for operator aborts and step timeouts.
+func TestAdapterCancelStopsDescendants(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell fixture")
+	}
+	const work = "echo x > started-$0; sleep 3; echo x > leaked-$0"
+	script := "#!/bin/sh\n" +
+		"sh -c '" + work + "' group &\n" +
+		"sh -c 'trap \"\" TERM; " + work + "' stubborn &\n"
+	children := []string{"group", "stubborn"}
+	if _, err := exec.LookPath("setsid"); err == nil {
+		// OpenCode launches its shell tool in a new session.
+		script += "setsid sh -c '" + work + "' session &\n"
+		children = append(children, "session")
+	}
+	t.Setenv("OPENCODE_SIMULATION_MODE", "0")
+	t.Setenv("ALL_ADAPTERS_SIMULATION_MODE", "0")
+	t.Setenv(binaryEnvVar, writeExecutable(t, script+"wait\n"))
+	adapter := NewAdapter()
+	workspace := t.TempDir()
+	attempt := &domain.Attempt{ID: "tree", Adapter: AdapterID}
+	begin := time.Now()
+	if err := adapter.Start(context.Background(), &domain.Step{Goal: "wait"}, attempt, workspace, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	for _, child := range children {
+		for {
+			if _, err := os.Stat(filepath.Join(workspace, "started-"+child)); err == nil {
+				break
+			}
+			if time.Since(begin) > 2*time.Second {
+				t.Fatalf("child %s never started", child)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if err := adapter.Cancel(context.Background(), attempt.ID); err != nil {
+		t.Fatal(err)
+	}
+	if running, _ := adapter.Poll(context.Background(), attempt.ID); running {
+		t.Fatal("attempt still running after Cancel returned")
+	}
+	time.Sleep(time.Until(begin.Add(6 * time.Second)))
+	for _, child := range children {
+		if _, err := os.Stat(filepath.Join(workspace, "leaked-"+child)); !os.IsNotExist(err) {
+			t.Errorf("child %s wrote to the workspace after Cancel: %v", child, err)
+		}
 	}
 }
 

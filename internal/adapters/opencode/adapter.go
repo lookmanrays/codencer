@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -22,6 +23,8 @@ const (
 	resultFile    = "result.json"
 	stdoutLogFile = "stdout.log"
 	stderrLogFile = "stderr.log"
+
+	cancelWait = 10 * time.Second
 )
 
 type processState struct {
@@ -108,7 +111,16 @@ func (a *Adapter) Cancel(ctx context.Context, attemptID string) error {
 		return nil
 	}
 	state.cancel()
-	return nil
+	// Callers may record a terminal state as soon as Cancel returns, so wait
+	// until the process tree can no longer touch the workspace.
+	select {
+	case <-state.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(cancelWait):
+		return fmt.Errorf("opencode attempt %s did not stop within %s", attemptID, cancelWait)
+	}
 }
 
 func (a *Adapter) CollectArtifacts(ctx context.Context, attemptID, attemptArtifactRoot string) ([]*domain.Artifact, error) {
@@ -144,9 +156,15 @@ func runAttempt(ctx context.Context, step *domain.Step, attempt *domain.Attempt,
 		return fmt.Errorf("create artifact root: %w", err)
 	}
 	prompt := buildPrompt(step, artifactRoot)
-	if err := os.WriteFile(filepath.Join(artifactRoot, "prompt.txt"), []byte(prompt), 0o644); err != nil {
+	promptPath := filepath.Join(artifactRoot, "prompt.txt")
+	if err := os.WriteFile(promptPath, []byte(prompt), 0o644); err != nil {
 		return fmt.Errorf("write prompt artifact: %w", err)
 	}
+	stdin, err := os.Open(promptPath)
+	if err != nil {
+		return fmt.Errorf("open prompt artifact: %w", err)
+	}
+	defer stdin.Close()
 
 	stdout, err := os.Create(filepath.Join(artifactRoot, stdoutLogFile))
 	if err != nil {
@@ -163,12 +181,12 @@ func runAttempt(ctx context.Context, step *domain.Step, attempt *domain.Attempt,
 	if err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, binary, commandArgs(step)...)
+	cmd := exec.Command(binary, commandArgs(step)...)
 	cmd.Dir = workspaceRoot
-	cmd.Stdin = strings.NewReader(prompt)
+	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	runErr := cmd.Run()
+	runErr := common.RunProcessTree(ctx, cmd)
 
 	result := resultFromOutput(attempt, filepath.Join(artifactRoot, stdoutLogFile), filepath.Join(artifactRoot, stderrLogFile), runErr, ctx.Err())
 	if err := writeResult(filepath.Join(artifactRoot, resultFile), result); err != nil {
@@ -201,9 +219,14 @@ func resultFromOutput(attempt *domain.Attempt, stdoutPath, stderrPath string, ru
 		result.RequestedAdapter = attempt.Adapter
 	}
 
-	summary, eventErr := parseEvents(stdoutPath)
-	if summary != "" {
-		result.Summary = summary
+	events := parseEvents(stdoutPath)
+	if events.lastText != "" {
+		result.Summary = events.lastText
+	}
+	if errors.Is(runErr, common.ErrProcessTreeAlive) {
+		result.State = domain.StepStateNeedsManualAttention
+		result.Summary = "OpenCode was told to stop, but some of its processes are still running."
+		return result
 	}
 	if ctxErr == context.Canceled {
 		result.State = domain.StepStateCancelled
@@ -215,9 +238,15 @@ func resultFromOutput(attempt *domain.Attempt, stdoutPath, stderrPath string, ru
 		result.Summary = "OpenCode execution timed out."
 		return result
 	}
-	if eventErr != "" || runErr != nil {
+	if events.eventError != "" || runErr != nil {
 		result.State = domain.StepStateFailedAdapter
-		result.Summary = firstNonEmpty(eventErr, stderrSummary(stderrPath), errorSummary(runErr), "OpenCode execution failed.")
+		result.Summary = firstNonEmpty(events.eventError, stderrSummary(stderrPath), errorSummary(runErr), "OpenCode execution failed.")
+		return result
+	}
+	// Exit status 0 alone does not prove that OpenCode ran the task.
+	if problem := events.incompleteReason(); problem != "" {
+		result.State = domain.StepStateFailedAdapter
+		result.Summary = problem
 	}
 	return result
 }

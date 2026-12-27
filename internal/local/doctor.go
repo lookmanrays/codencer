@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"agent-bridge/internal/profile"
 	"agent-bridge/internal/project"
 )
 
@@ -51,15 +52,14 @@ type ProbeResult struct {
 type ProbeFunc func(command string, args ...string) ProbeResult
 
 type DoctorOptions struct {
-	Paths          Paths
-	Config         Config
-	RepoRoot       string
-	ProjectID      string
-	ToolchainOnly  bool
-	Strict         bool
-	Probe          ProbeFunc
-	HTTPClient     *http.Client
-	ActiveAdapters []string
+	Paths         Paths
+	Config        Config
+	RepoRoot      string
+	ProjectID     string
+	ToolchainOnly bool
+	Strict        bool
+	Probe         ProbeFunc
+	HTTPClient    *http.Client
 }
 
 func BuildDoctorReport(opts DoctorOptions) DoctorReport {
@@ -98,10 +98,10 @@ func BuildDoctorReport(opts DoctorOptions) DoctorReport {
 		agentBinaryCheck(probe, "codex_cli", "CODEX_BINARY", "codex"),
 		agentBinaryCheck(probe, "claude_cli", "CLAUDE_BINARY", "claude"),
 	)
-	if adapterActive(opts.ActiveAdapters, "opencode") || os.Getenv("OPENCODE_BINARY") != "" {
+	if projectUsesAdapter(opts, "opencode") || os.Getenv("OPENCODE_BINARY") != "" {
 		checks = append(checks, agentBinaryCheck(probe, "opencode_cli", "OPENCODE_BINARY", "opencode"))
 	} else {
-		checks = append(checks, Check{Name: "opencode_cli", Status: CheckSkipped, Detail: "not in active adapter profile"})
+		checks = append(checks, Check{Name: "opencode_cli", Status: CheckSkipped, Detail: "not used by the selected project"})
 	}
 	checks = append(checks,
 		relayConnectorPresenceCheck(opts.RepoRoot, opts.Config),
@@ -357,11 +357,43 @@ func firstLine(output, fallback string) string {
 	return line
 }
 
-func adapterActive(adapters []string, name string) bool {
-	for _, a := range adapters {
-		if strings.EqualFold(strings.TrimSpace(a), name) {
+func projectUsesAdapter(opts DoctorOptions, name string) bool {
+	registry, err := project.LoadRegistry(opts.Paths.ProjectsFile)
+	if err != nil {
+		return false
+	}
+	var selected *project.Project
+	if resolved, err := project.ResolveProject(registry, project.ResolveOptions{ExplicitID: opts.ProjectID}); err == nil {
+		selected = &resolved.Project
+	}
+	return AdapterInUse(registry, selected, name)
+}
+
+// AdapterInUse reports whether the selected project runs on adapter. Without a
+// selected project it considers every registered one.
+func AdapterInUse(registry *project.Registry, selected *project.Project, adapter string) bool {
+	if selected != nil {
+		return projectAdapter(*selected) == adapter
+	}
+	if registry == nil {
+		return false
+	}
+	for _, p := range registry.Projects {
+		if projectAdapter(p) == adapter {
 			return true
 		}
 	}
 	return false
+}
+
+func projectAdapter(p project.Project) string {
+	resolved, err := profile.Resolve(profile.ResolveOptions{
+		ProjectDefaultAdapter: p.DefaultAdapter,
+		ProjectProfile:        p.AdapterProfile,
+		AllowDangerousBypass:  true,
+	})
+	if err != nil {
+		return strings.TrimSpace(p.DefaultAdapter)
+	}
+	return resolved.Adapter
 }

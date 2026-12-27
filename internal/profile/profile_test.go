@@ -86,3 +86,17 @@ func TestResolveRejectsAdapterMismatch(t *testing.T) {
 		t.Fatal("expected adapter/profile mismatch to fail")
 	}
 }
+
+func TestForAdapterReplacesOnlyIncompatibleProfiles(t *testing.T) {
+	for _, tc := range []struct{ adapter, current, want string }{
+		{"opencode", "codex-workspace", "opencode-default"},
+		{"opencode", "", "opencode-default"},
+		{"codex", "codex-full", "codex-full"},
+		{"codex", "codex-danger-bypass", "codex-danger-bypass"},
+		{"unmapped", "codex-workspace", "codex-workspace"},
+	} {
+		if got := ForAdapter(tc.adapter, tc.current); got != tc.want {
+			t.Errorf("ForAdapter(%q, %q) = %q, want %q", tc.adapter, tc.current, got, tc.want)
+		}
+	}
+}

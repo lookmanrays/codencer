@@ -13,6 +13,7 @@ import (
 	"agent-bridge/internal/domain"
 	"agent-bridge/internal/local"
 	"agent-bridge/internal/localexec"
+	"agent-bridge/internal/profile"
 	"agent-bridge/internal/relay"
 )
 
@@ -175,23 +176,26 @@ func connectorWatchdogCheck(rt *runtimeContext) Check {
 func executorChecks(rt *runtimeContext) []Check {
 	needed := map[string]bool{}
 	for _, p := range rt.registry.Projects {
-		profile := p.AdapterProfile
-		if profile == "" {
-			profile = p.DefaultAdapter
+		profileID := p.AdapterProfile
+		if profileID == "" {
+			profileID = p.DefaultAdapter
 		}
-		if strings.HasPrefix(profile, "codex") || p.DefaultAdapter == "codex" {
+		if strings.HasPrefix(profileID, "codex") || p.DefaultAdapter == "codex" {
 			needed["codex"] = true
 		}
-		if strings.HasPrefix(profile, "claude") || p.DefaultAdapter == "claude" {
+		if strings.HasPrefix(profileID, "claude") || p.DefaultAdapter == "claude" {
 			needed["claude"] = true
 		}
 	}
+	// OpenCode is optional, so other projects must not fail when it is missing.
+	needed["opencode"] = local.AdapterInUse(rt.registry, rt.project, "opencode")
 	checks := []Check{}
-	for _, binary := range []string{"codex", "claude"} {
+	for _, binary := range []string{"codex", "claude", "opencode"} {
 		if !needed[binary] {
 			continue
 		}
-		result := local.DefaultProbe(binary, "--version")
+		command, _ := profile.ExecutorBinary(binary)
+		result := local.DefaultProbe(command, "--version")
 		if result.Err != nil {
 			checks = append(checks, Check{Name: "executor_" + binary, Status: local.CheckError, BlockerType: ProblemExecutorMissing, Message: result.Err.Error()})
 			continue

@@ -45,7 +45,9 @@ OpenCode runs use the locally authenticated `opencode` CLI. Set `OPENCODE_BINARY
 when it is not on `PATH`, or set `OPENCODE_SIMULATION_MODE=1` for deterministic
 adapter testing. Codencer invokes `opencode run` with structured JSON events and
 OpenCode's unattended permission flag; explicit deny rules in the local OpenCode
-configuration remain enforced.
+configuration remain enforced. A run counts as completed only when OpenCode
+reports a finished step; exit status 0 alone is not enough. Cancelling a run, or
+reaching its timeout, stops OpenCode and the processes it started.
 
 Gateway MCP tools accept the same override:
 

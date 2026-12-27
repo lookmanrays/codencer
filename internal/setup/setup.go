@@ -25,6 +25,7 @@ import (
 	"agent-bridge/internal/localexec"
 	manifestpkg "agent-bridge/internal/manifest"
 	"agent-bridge/internal/mcpconfig"
+	"agent-bridge/internal/profile"
 	"agent-bridge/internal/project"
 	"agent-bridge/internal/readiness"
 	"agent-bridge/internal/relay"
@@ -181,14 +182,14 @@ func Local(ctx context.Context, opts LocalOptions) (Report, error) {
 
 	if strings.TrimSpace(opts.ProjectID) != "" {
 		adapter := firstNonEmpty(opts.Adapter, "codex")
-		profile := firstNonEmpty(opts.AdapterProfile, defaultProfile(adapter))
+		adapterProfile := firstNonEmpty(opts.AdapterProfile, defaultProfile(adapter))
 		cfg, _ := local.LoadConfig(paths.ConfigFile)
 		machine, _, _ := local.EnsureMachine(paths.MachineFile, started)
 		next, warnings, err := project.NewProject(project.ProjectOptions{
 			ID:             opts.ProjectID,
 			RepoRoot:       repo,
 			DefaultAdapter: adapter,
-			AdapterProfile: profile,
+			AdapterProfile: adapterProfile,
 			DaemonURL:      cfg.DefaultDaemonURL,
 			MachineID:      machine.MachineID,
 			HostLabel:      machine.HostLabel,
@@ -898,14 +899,7 @@ func sha256Hex(value string) string {
 }
 
 func defaultProfile(adapter string) string {
-	switch strings.TrimSpace(adapter) {
-	case "claude":
-		return "claude-default"
-	case "fake":
-		return "fake-success"
-	default:
-		return "codex-workspace"
-	}
+	return firstNonEmpty(profile.DefaultForAdapter(adapter), "codex-workspace")
 }
 
 func firstNonEmpty(values ...string) string {

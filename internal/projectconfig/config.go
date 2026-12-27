@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 
+	"agent-bridge/internal/profile"
 	projectpkg "agent-bridge/internal/project"
 )
 
@@ -133,7 +134,7 @@ func Default(opts DefaultOptions) Config {
 	}
 	defaultProfile := strings.TrimSpace(opts.DefaultProfile)
 	if defaultProfile == "" {
-		defaultProfile = "codex-workspace"
+		defaultProfile = profile.ForAdapter(defaultAdapter, "codex-workspace")
 	}
 	root := strings.TrimSpace(opts.WorkspaceRoot)
 	if root == "" {
