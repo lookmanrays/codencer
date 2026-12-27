@@ -125,6 +125,12 @@ func (t *processTree) refresh() ([]processInfo, error) {
 			continue
 		}
 		marked, err := processHasMarker(proc.pid, t.marker)
+		if processDisappeared(err) {
+			// The process table and environment are read separately. A process
+			// that exited in between cannot write, and its children get their
+			// own entries in the next scan.
+			continue
+		}
 		if err != nil {
 			current, readErr := readProcess(proc.pid)
 			if !processDisappeared(readErr) && (readErr != nil || !current.zombie && current.start == proc.start) {
